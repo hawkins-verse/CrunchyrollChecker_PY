@@ -1,24 +1,19 @@
 #!/usr/bin/env python3
 """
-bot.py — Full-Featured Crunchyroll Telegram Bot (@hawkins_verse)
-Includes:
-- /phone, /pc, /gen with Plan Selection (Mega Fan, Ultimate Fan, Fan, Auto Best) + Fallback Chain
-- /crtv <code | QR URL> + Direct QR Photo Scanner (Google Lens style)
-- Zero-Scan /upload (with animation) + Personal Vault (/self, /aself, /rself)
-- Auto-Cleanup (dead/free/expired) + Normal User Burn vs Admin Zero-Burn
-- 5-Layer Security: Approved Group Lock, Live Membership Check, VIP DM Approve, 1st-Time DM Guard, Maintenance Lock
-- Dual Delivery (Group HTML Card + Private DM Cookie File with 2-Min Strikethrough Auto-Expiry)
-- Scoped Slash Menus, /help (Hindi+English), Owner Command Explanation, /stats, Interactive /export
+bot.py — Clean Crunchyroll Telegram Bot (@hawkins_by_crunchyroll_bot)
+- Removed Phone & PC buttons/commands (Clean UI: /gen + /crtv)
+- Smart Direct File Upload with Interactive YES / NO Confirmation Buttons
+- Fixed /addgroup (works both inside Group and via DM with Chat ID) + ChatMemberHandler Guard
+- Google Lens Multi-Pass QR Photo & URL TV Login (/crtv)
+- Personal Vault (/self, /aself, /rself), 5-Layer Security, 2-Min Expiry & Live ZIP Export
 """
 
 import os
-import re
 import io
 import sys
 import html
 import json
 import time
-import shutil
 import zipfile
 import asyncio
 import logging
@@ -43,6 +38,7 @@ from telegram.ext import (
     CommandHandler,
     MessageHandler,
     CallbackQueryHandler,
+    ChatMemberHandler,
     ContextTypes,
     filters,
 )
@@ -61,6 +57,7 @@ from checker import (
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "YOUR_TELEGRAM_BOT_TOKEN_HERE").strip()
 OWNER_ID = int(os.environ.get("OWNER_ID", "0"))
 OWNER_USERNAME = os.environ.get("OWNER_USERNAME", "hawkins_verse").lstrip("@")
+BOT_USERNAME = os.environ.get("BOT_USERNAME", "hawkins_by_crunchyroll_bot").lstrip("@")
 SELF_VAULT_LIMIT = int(os.environ.get("SELF_VAULT_LIMIT", "100"))
 DEFAULT_DAILY_LIMIT = int(os.environ.get("DEFAULT_DAILY_LIMIT", "3"))
 
@@ -78,20 +75,21 @@ logging.getLogger("telegram").setLevel(logging.WARNING)
 log = logging.getLogger("CrunchyBot")
 
 DB_LOCK = threading.RLock()
+PENDING_UPLOADS: Dict[str, Dict] = {}  # upload_id -> {"user_id": int, "filename": str, "items": list}
 
 
 def default_db() -> Dict:
     return {
-        "global_vault": [],          # list of {"id", "kind", "raw", "label", "plan_hint"}
-        "personal_vaults": {},       # str(user_id): list of items
+        "global_vault": [],
+        "personal_vaults": {},
         "admins": [OWNER_ID] if OWNER_ID else [],
-        "approved_groups": {},       # str(chat_id): {"title": str, "link": str}
-        "vip_dm_users": [],          # list of int user_ids
-        "dm_started_users": [],      # list of int user_ids who started DM
+        "approved_groups": {},
+        "vip_dm_users": [],
+        "dm_started_users": [],
         "daily_limit": DEFAULT_DAILY_LIMIT,
-        "quotas": {},                # str(user_id): {"date": "YYYY-MM-DD", "used": int}
+        "quotas": {},
         "locked": False,
-        "pending_action": {},        # str(user_id): {"type": ...}
+        "pending_action": {},
         "stats": {
             "checked": 0,
             "hits": 0,
@@ -128,7 +126,7 @@ def save_db(db: Dict):
 
 
 # ==============================================================================
-# 2. UI HELPERS (CLICKABLE BLUE USERNAMES & FORMATTING)
+# 2. UI HELPERS (CLICKABLE BLUE USERNAMES)
 # ==============================================================================
 def clickable_user(user) -> str:
     if not user:
@@ -210,20 +208,14 @@ async def check_security_layers(update: Update, context: ContextTypes.DEFAULT_TY
     approved_groups = db.get("approved_groups", {})
     if chat.type in ("group", "supergroup"):
         if str(chat.id) not in approved_groups and not admin_flag:
-            await msg.reply_text("⛔ Yeh group approved nahi hai. Bot leaving...")
-            try:
-                await context.bot.leave_chat(chat.id)
-            except Exception:
-                pass
+            await msg.reply_text("⛔ Yeh group approved nahi hai. Admin pehle <code>/addgroup</code> chalayein.", parse_mode=ParseMode.HTML)
             return False, db
     elif chat.type == "private":
-        # Track DM started
         if uid not in db.get("dm_started_users", []):
             db.setdefault("dm_started_users", []).append(uid)
             save_db(db)
 
         if not admin_flag and uid not in db.get("vip_dm_users", []):
-            # Check if user is an active member of any approved group
             in_group = False
             grp_link = ""
             for gid_str, ginfo in approved_groups.items():
@@ -251,7 +243,7 @@ async def check_security_layers(update: Update, context: ContextTypes.DEFAULT_TY
                 )
                 return False, db
 
-    # Layer 3: Live Group Membership Check (when inside approved group)
+    # Layer 3: Live Group Membership Check
     if chat.type in ("group", "supergroup") and not admin_flag:
         try:
             member = await context.bot.get_chat_member(chat.id, uid)
@@ -261,13 +253,13 @@ async def check_security_layers(update: Update, context: ContextTypes.DEFAULT_TY
         except Exception:
             pass
 
-    # Layer 4: 1st-Time DM Start Check (prevent burning cookie if DM is closed)
+    # Layer 4: 1st-Time DM Start Check (prevent wasting cookie if DM is closed)
     if require_dm_started and chat.type != "private" and not admin_flag:
         if uid not in db.get("dm_started_users", []):
-            bot_username = context.bot.username
-            kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔗 Start bot »", url=f"https://t.me/{bot_username}?start=verify")]])
+            bot_uname = context.bot.username or BOT_USERNAME
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔗 Start bot »", url=f"https://t.me/{bot_uname}?start=verify")]])
             await msg.reply_text(
-                f"⚠️ {clickable_user(user)}, pehle bot ko Private DM mein <b>Start</b> karein taaki aapka login token/cookie DM mein bheja ja sake!",
+                f"⚠️ {clickable_user(user)}, pehle bot ko Private DM mein <b>Start</b> karein taaki aapka login cookie DM mein bheja ja sake!",
                 parse_mode=ParseMode.HTML,
                 reply_markup=kb,
             )
@@ -291,20 +283,12 @@ async def check_security_layers(update: Update, context: ContextTypes.DEFAULT_TY
 # 4. CORE VAULT SCANNER (PERSONAL VAULT FIRST -> GLOBAL VAULT FALLBACK)
 # ==============================================================================
 def pull_live_account_from_vaults(uid: int, preferred_plan: str = "Auto Best") -> Tuple[Optional[Dict], str, bool]:
-    """
-    Scans user's personal vault first, then global vault.
-    - Auto-deletes DEAD / FREE / EXPIRED items.
-    - Burns valid item for normal users; keeps intact (zero-burn) for Owner/Admins.
-    Returns: (acc_info, source_label, burned_flag)
-    """
     db = load_db()
     admin_flag = is_admin(uid, db)
     p_vault = db.setdefault("personal_vaults", {}).setdefault(str(uid), [])
     g_vault = db.setdefault("global_vault", [])
 
-    # Build ordered candidate list: (vault_type, index, item)
-    # Personal vault always comes first!
-    def _scan_list(vault_list: List[Dict], is_personal: bool) -> Optional[Dict]:
+    def _scan_list(vault_list: List[Dict], is_personal: bool) -> Optional[Tuple[Dict, str, bool]]:
         idx = 0
         rate_limit_hits = 0
         while idx < len(vault_list):
@@ -312,7 +296,7 @@ def pull_live_account_from_vaults(uid: int, preferred_plan: str = "Auto Best") -
             with DB_LOCK:
                 db["stats"]["checked"] += 1
 
-            status, info, rsn = verify_vault_item(item)
+            status, info, _ = verify_vault_item(item)
 
             if status == "RATE_LIMITED":
                 rate_limit_hits += 1
@@ -322,24 +306,19 @@ def pull_live_account_from_vaults(uid: int, preferred_plan: str = "Auto Best") -
                 continue
 
             if status != "VALID" or not info:
-                # Auto-cleanup dead/free/expired
                 vault_list.pop(idx)
                 save_db(db)
                 continue
 
-            # Valid Hit!
             with DB_LOCK:
                 db["stats"]["hits"] += 1
 
-            # Plan filter check (if specific plan requested and other items remain)
             plan_got = info.get("plan", "").lower()
             pref = preferred_plan.lower()
             if pref != "auto best" and pref not in plan_got and (idx + 1) < len(vault_list):
-                # Keep it in vault and look for preferred plan first
                 idx += 1
                 continue
 
-            # Burn rule: Personal vault items burn on use; Global vault burns for normal users only
             burned = False
             if is_personal or not admin_flag:
                 vault_list.pop(idx)
@@ -352,12 +331,10 @@ def pull_live_account_from_vaults(uid: int, preferred_plan: str = "Auto Best") -
 
         return None
 
-    # 1. Try Personal Vault First
     res_p = _scan_list(p_vault, is_personal=True)
     if res_p:
         return res_p
 
-    # 2. Fallback to Global Vault
     res_g = _scan_list(g_vault, is_personal=False)
     if res_g:
         return res_g
@@ -388,15 +365,13 @@ async def schedule_dm_expiry(context: ContextTypes.DEFAULT_TYPE, chat_id: int, m
 
 
 # ==============================================================================
-# 6. COMMANDS: /start, /help, /phone, /pc, /gen, /crtv
+# 6. COMMANDS: /start, /help, /gen, /crtv (NO PHONE/PC BUTTONS)
 # ==============================================================================
 async def setup_scoped_commands(bot, db: Dict):
     user_cmds = [
         BotCommand("start", "Start bot & check status"),
-        BotCommand("phone", "Get Crunchyroll Phone login cookie"),
-        BotCommand("pc", "Get Crunchyroll PC browser cookie"),
-        BotCommand("gen", "Generate account with Plan selection"),
-        BotCommand("crtv", "Activate Smart TV via 6-digit code or QR"),
+        BotCommand("gen", "Generate Crunchyroll Cookie (Plan Select)"),
+        BotCommand("crtv", "Activate Smart TV via Code or QR"),
         BotCommand("self", "Check your Personal Vault"),
         BotCommand("aself", "Add cookies/combos to Personal Vault"),
         BotCommand("rself", "Clear your Personal Vault"),
@@ -406,8 +381,8 @@ async def setup_scoped_commands(bot, db: Dict):
         BotCommand("upload", "Reply to ZIP/TXT/JSON for Zero-Scan Upload"),
         BotCommand("export", "Export live verified cookies ZIP"),
         BotCommand("stats", "Full Bot & Vault Statistics"),
-        BotCommand("addgroup", "Approve current group"),
-        BotCommand("delgroup", "Remove current group"),
+        BotCommand("addgroup", "Approve current group (or pass Chat ID)"),
+        BotCommand("delgroup", "Remove approved group"),
         BotCommand("groups", "List approved groups"),
         BotCommand("approve", "Grant VIP DM access to user"),
         BotCommand("unapprove", "Revoke VIP DM access"),
@@ -449,10 +424,6 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     kb = [
         [
-            InlineKeyboardButton("📱 Phone Login", callback_data="gen_Phone_Auto Best"),
-            InlineKeyboardButton("💻 PC Cookie", callback_data="gen_PC_Auto Best"),
-        ],
-        [
             InlineKeyboardButton("🎯 Select Plan (/gen)", callback_data="menu_plans"),
             InlineKeyboardButton("📺 TV Activate (/crtv)", callback_data="help_crtv"),
         ],
@@ -472,7 +443,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🔐 <b>Your Personal Vault:</b> <code>{p_count}/{SELF_VAULT_LIMIT}</code>\n"
         f"⚡ <b>Daily Quota Left:</b> <code>{rem_str}</code>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"<i>Use /phone, /pc, /gen or /crtv &lt;code&gt; (ya TV QR photo bhejein).</i>"
+        f"<i>Use <code>/gen</code> for cookie login or <code>/crtv &lt;code&gt;</code> (ya TV QR photo bhejein).</i>"
     )
     await msg.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
 
@@ -482,15 +453,15 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
         "📖 <b>CRUNCHYROLL BOT — USER GUIDE (HINDI + ENGLISH)</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        "1️⃣ <b>Phone / PC Login (<code>/phone</code>, <code>/pc</code>, <code>/gen</code>):</b>\n"
-        "   • Group mein command chalayein, aapka browser-ready Netscape cookie file aur account details <b>Private DM</b> mein aayengi.\n"
-        "   • DM mein aaya token/cookie <b>2 minute</b> mein auto-expire ho jata hai.\n\n"
+        "1️⃣ <b>Generate Cookie Login (<code>/gen</code>):</b>\n"
+        "   • Group mein <code>/gen</code> chalayein aur plan chunein. Browser-ready Netscape cookie file aur details <b>Private DM</b> mein aayengi.\n"
+        "   • DM mein aaya session <b>2 minute</b> mein auto-expire ho jata hai.\n\n"
         "2️⃣ <b>Smart TV Activation (<code>/crtv</code> &amp; QR Scan):</b>\n"
-        "   • TV screen par dikh raha 6-digit code likhein: <code>/crtv L8WK4J</code>\n"
-        "   • Ya QR scan link bhejein: <code>/crtv https://www.crunchyroll.com/activate?code=...</code>\n"
+        "   • TV screen par dikh raha code likhein: <code>/crtv L8WK4J</code>\n"
+        "   • Ya QR link bhejein: <code>/crtv https://www.crunchyroll.com/activate?code=...</code>\n"
         "   • Ya seedha TV ke <b>QR Code ki Photo</b> bhej dein (Google Lens style auto-scan)!\n\n"
         "3️⃣ <b>Personal Vault (<code>/self</code>, <code>/aself</code>, <code>/rself</code>):</b>\n"
-        "   • Apni cookies/combos <code>/aself</code> reply karke save karein (max 100). Bot hamesha pehle aapka personal vault use karega.\n"
+        "   • Apni cookies/combos <code>/aself</code> reply karke save karein (max 100). Bot pehle aapka personal vault use karega.\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         f"👑 Powered by <a href='https://t.me/{OWNER_USERNAME}'>@{OWNER_USERNAME}</a>"
     )
@@ -503,12 +474,12 @@ async def cmd_gen_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     kb = [
         [
-            InlineKeyboardButton("👑 Mega Fan", callback_data="gen_PC_Mega Fan"),
-            InlineKeyboardButton("💎 Ultimate Fan", callback_data="gen_PC_Ultimate Fan"),
+            InlineKeyboardButton("👑 Mega Fan", callback_data="gen_Mega Fan"),
+            InlineKeyboardButton("💎 Ultimate Fan", callback_data="gen_Ultimate Fan"),
         ],
         [
-            InlineKeyboardButton("⭐ Fan Plan", callback_data="gen_PC_Fan"),
-            InlineKeyboardButton("⚡ Auto Best (Fallback)", callback_data="gen_PC_Auto Best"),
+            InlineKeyboardButton("⭐ Fan Plan", callback_data="gen_Fan"),
+            InlineKeyboardButton("⚡ Auto Best (Fallback)", callback_data="gen_Auto Best"),
         ],
     ]
     await update.effective_message.reply_text(
@@ -519,21 +490,20 @@ async def cmd_gen_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-async def execute_token_delivery(update: Update, context: ContextTypes.DEFAULT_TYPE, device_label: str, plan_pref: str):
+async def execute_token_delivery(update: Update, context: ContextTypes.DEFAULT_TYPE, plan_pref: str):
     ok, db = await check_security_layers(update, context, require_dm_started=True)
     if not ok:
         return
 
     user = update.effective_user
-    chat = update.effective_chat
     msg = update.effective_message
 
     wait_msg = await msg.reply_text(
-        f"🔍 <b>Scanning Vault for {html.escape(device_label)} ({html.escape(plan_pref)})...</b>",
+        f"🔍 <b>Scanning Vault ({html.escape(plan_pref)})...</b>",
         parse_mode=ParseMode.HTML,
     )
 
-    acc_info, source_vault, burned = await asyncio.to_thread(pull_live_account_from_vaults, user.id, plan_pref)
+    acc_info, source_vault, _ = await asyncio.to_thread(pull_live_account_from_vaults, user.id, plan_pref)
     db = load_db()
 
     if not acc_info:
@@ -553,9 +523,8 @@ async def execute_token_delivery(update: Update, context: ContextTypes.DEFAULT_T
     rem_vault = total_vault_count(db)
     rem_quota = "Unlimited" if is_admin(user.id, db) else f"{get_remaining_quota(user.id, db)}/{db.get('daily_limit', 3)}"
 
-    # 1. Send Private DM Cookie File + Details (with 2-min auto-expiry)
     dm_summary = (
-        f"🍿 <b>CRUNCHYROLL {html.escape(device_label.upper())} LOGIN</b>\n"
+        f"🍿 <b>CRUNCHYROLL PREMIUM LOGIN</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"📧 <b>Email:</b> <code>{html.escape(acc_info['email'])}</code>\n"
         f"💎 <b>Plan:</b> <code>{html.escape(acc_info['plan'])}</code>\n"
@@ -572,7 +541,7 @@ async def execute_token_delivery(update: Update, context: ContextTypes.DEFAULT_T
     try:
         cookie_bytes = acc_info["netscape_txt"].encode("utf-8")
         bio = io.BytesIO(cookie_bytes)
-        bio.name = f"Crunchyroll_{acc_info['plan'].replace(' ', '_')}_@hawkins_verse.txt"
+        bio.name = f"Crunchyroll_{acc_info['plan'].replace(' ', '_')}_@{OWNER_USERNAME}.txt"
 
         await context.bot.send_document(
             chat_id=user.id,
@@ -589,12 +558,10 @@ async def execute_token_delivery(update: Update, context: ContextTypes.DEFAULT_T
         )
         return
 
-    # 2. Group Confirmation Card (Bilingual Hindi + English, No Cookie Leak)
     group_card = (
         f"✅ <b>CRUNCHYROLL LOGIN GENERATED!</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"👤 <b>User:</b> {clickable_user(user)}\n"
-        f"📱 <b>Device:</b> <code>{html.escape(device_label)}</code>\n"
         f"🌍 <b>Country:</b> {acc_info['country_display']}\n"
         f"💎 <b>Plan:</b> <code>{html.escape(acc_info['plan'])}</code>\n"
         f"👥 <b>Streams:</b> <code>{html.escape(acc_info['streams'])}</code>\n"
@@ -604,14 +571,6 @@ async def execute_token_delivery(update: Update, context: ContextTypes.DEFAULT_T
         f"📩 <i>Aapka login cookie aur details Private DM mein bhej di gayi hain (2 min mein expire hoga).</i>"
     )
     await wait_msg.edit_text(group_card, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-
-
-async def cmd_phone(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await execute_token_delivery(update, context, "Phone", "Auto Best")
-
-
-async def cmd_pc(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await execute_token_delivery(update, context, "PC Browser", "Auto Best")
 
 
 # ==============================================================================
@@ -640,7 +599,7 @@ async def process_tv_activation(update: Update, context: ContextTypes.DEFAULT_TY
         parse_mode=ParseMode.HTML,
     )
 
-    acc_info, source_vault, burned = await asyncio.to_thread(pull_live_account_from_vaults, user.id, "Auto Best")
+    acc_info, _, burned = await asyncio.to_thread(pull_live_account_from_vaults, user.id, "Auto Best")
     db = load_db()
 
     if not acc_info:
@@ -675,7 +634,6 @@ async def process_tv_activation(update: Update, context: ContextTypes.DEFAULT_TY
         )
         await status_msg.edit_text(card, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
     else:
-        # Refund item back to vault if TV code itself was invalid/expired!
         if burned:
             re_item = {
                 "id": f"re_{int(time.time())}",
@@ -685,7 +643,6 @@ async def process_tv_activation(update: Update, context: ContextTypes.DEFAULT_TY
             }
             db.setdefault("global_vault", []).insert(0, re_item)
             save_db(db)
-            rem_vault = total_vault_count(db)
 
         fail_card = (
             f"❌ <b>Invalid or Expired TV Code</b>\n"
@@ -702,7 +659,6 @@ async def process_tv_activation(update: Update, context: ContextTypes.DEFAULT_TY
 
 async def cmd_crtv(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
-    # Support /crtv replying to a QR photo
     if msg.reply_to_message and msg.reply_to_message.photo:
         await handle_qr_photo(update, context, target_msg=msg.reply_to_message)
         return
@@ -751,15 +707,72 @@ async def handle_qr_photo(update: Update, context: ContextTypes.DEFAULT_TYPE, ta
     await process_tv_activation(update, context, qr_url)
 
 
-async def handle_direct_qr_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = (update.effective_message.text or "").strip()
-    if "crunchyroll.com/activate" in text.lower() and "code=" in text.lower():
-        await process_tv_activation(update, context, text)
+# ==============================================================================
+# 8. SMART UPLOAD (AUTO YES/NO PROMPT + /upload) & PERSONAL VAULT
+# ==============================================================================
+async def handle_direct_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Jab Owner/Admin seedha ZIP/TXT/JSON bheje toh YES/NO permission maangega."""
+    db = load_db()
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or not msg.document:
+        return
+
+    doc = msg.document
+    fname = doc.file_name or "upload.txt"
+    if not fname.lower().endswith((".txt", ".zip", ".json", ".lce")):
+        return
+
+    if not is_admin(user.id, db):
+        await msg.reply_text(
+            "💡 Apne Personal Vault mein add karne ke liye is file par reply karke <code>/aself</code> likhein.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    status = await msg.reply_text(
+        f"📦 <b>Reading <code>{html.escape(fname)}</code>...</b>",
+        parse_mode=ParseMode.HTML,
+    )
+    tg_file = await doc.get_file()
+    raw_bytes = await tg_file.download_as_bytearray()
+    items = await asyncio.to_thread(extract_items_from_upload, fname, bytes(raw_bytes))
+
+    if not items:
+        await status.edit_text(
+            f"❌ <b>No Valid Cookies or ID:Pass Found!</b>\nFile <code>{html.escape(fname)}</code> mein koi valid entry nahi mili.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    ck_count = sum(1 for x in items if x["kind"] == "cookie")
+    acc_count = sum(1 for x in items if x["kind"] == "combo")
+    up_id = f"{user.id}_{int(time.time())}"
+    PENDING_UPLOADS[up_id] = {
+        "user_id": user.id,
+        "filename": fname,
+        "items": items,
+    }
+
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✅ Yes, Upload Now", callback_data=f"upyes_{up_id}"),
+            InlineKeyboardButton("❌ No, Cancel", callback_data=f"upno_{up_id}"),
+        ]
+    ])
+    await status.edit_text(
+        f"📥 <b>SMART UPLOAD READY (ZERO-SCAN)</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"📄 <b>File:</b> <code>{html.escape(fname)}</code>\n"
+        f"🍪 <b>Cookies Detected:</b> <code>{ck_count}</code>\n"
+        f"🔑 <b>ID:Pass Detected:</b> <code>{acc_count}</code>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"❓ <b>Kya inhe Global Vault mein save kar doon?</b>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=kb,
+    )
 
 
-# ==============================================================================
-# 8. ZERO-SCAN UPLOAD (/upload) & PERSONAL VAULT (/self, /aself, /rself)
-# ==============================================================================
 async def cmd_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
     db = load_db()
     user = update.effective_user
@@ -772,7 +785,7 @@ async def cmd_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
     doc_msg = msg.reply_to_message if (msg.reply_to_message and msg.reply_to_message.document) else msg
     if not doc_msg.document:
         await msg.reply_text(
-            "⚠️ Kisi <code>.zip</code>, <code>.txt</code>, <code>.json</code>, ya <code>.lce</code> file par reply karke <code>/upload</code> likhein!",
+            "⚠️ Seedha <code>.zip</code> / <code>.txt</code> file bhejein ya file par reply karke <code>/upload</code> likhein!",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -783,21 +796,13 @@ async def cmd_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"📥 <b>Uploading <code>{html.escape(fname)}</code>...</b>\n<code>[██░░░░░░░░] 20%</code> Downloading...",
         parse_mode=ParseMode.HTML,
     )
-
     tg_file = await doc.get_file()
     raw_bytes = await tg_file.download_as_bytearray()
-
-    await anim.edit_text(
-        f"📦 <b>Extracting <code>{html.escape(fname)}</code>...</b>\n<code>[██████░░░░] 65%</code> Zero-Scan Parsing (Cookies + ID:Pass)...",
-        parse_mode=ParseMode.HTML,
-    )
     items = await asyncio.to_thread(extract_items_from_upload, fname, bytes(raw_bytes))
 
     db = load_db()
     existing_ids = {x["id"] for x in db.get("global_vault", [])}
-    added_ck = 0
-    added_acc = 0
-    skipped = 0
+    added_ck = added_acc = skipped = 0
 
     for it in items:
         if it["id"] in existing_ids:
@@ -811,7 +816,6 @@ async def cmd_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
             added_acc += 1
 
     save_db(db)
-
     await anim.edit_text(
         f"✅ <b>ZERO-SCAN UPLOAD COMPLETE!</b>\n"
         f"<code>[██████████] 100%</code>\n"
@@ -820,9 +824,7 @@ async def cmd_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"🍪 <b>Cookies Added:</b> <code>{added_ck}</code>\n"
         f"🔑 <b>ID:Pass Added:</b> <code>{added_acc}</code>\n"
         f"⏭ <b>Duplicates Skipped:</b> <code>{skipped}</code>\n"
-        f"📦 <b>Total Global Vault:</b> <code>{total_vault_count(db)}</code>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"<i>No API scan performed. Verification runs on-demand only.</i>",
+        f"📦 <b>Total Global Vault:</b> <code>{total_vault_count(db)}</code>",
         parse_mode=ParseMode.HTML,
     )
 
@@ -847,7 +849,7 @@ async def cmd_self(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_aself(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    ok, db = await check_security_layers(update, context, require_dm_started=False)
+    ok, _ = await check_security_layers(update, context, require_dm_started=False)
     if not ok:
         return
     user = update.effective_user
@@ -922,7 +924,6 @@ async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def run_live_zip_export(update: Update, context: ContextTypes.DEFAULT_TYPE, target_count: int):
     db = load_db()
-    user = update.effective_user
     msg = update.effective_message
     g_vault = db.get("global_vault", [])
 
@@ -989,7 +990,7 @@ async def run_live_zip_export(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 # ==============================================================================
-# 10. ADMIN, GROUP LOCK, QUOTA, BACKUP & STATS COMMANDS
+# 10. ADMIN, FIXED /addgroup, QUOTA, BACKUP & STATS COMMANDS
 # ==============================================================================
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     db = load_db()
@@ -1022,20 +1023,49 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_addgroup(update: Update, context: ContextTypes.DEFAULT_TYPE):
     db = load_db()
-    if not is_admin(update.effective_user.id, db):
-        return
+    user = update.effective_user
     chat = update.effective_chat
-    if chat.type not in ("group", "supergroup"):
-        await update.effective_message.reply_text("⚠️ Yeh command group ke andar chalayein.")
+    msg = update.effective_message
+    if not is_admin(user.id, db):
         return
-    link = ""
-    try:
-        link = await context.bot.export_chat_invite_link(chat.id)
-    except Exception:
-        link = f"https://t.me/{chat.username}" if chat.username else ""
-    db.setdefault("approved_groups", {})[str(chat.id)] = {"title": chat.title or str(chat.id), "link": link}
+
+    # Support both in-group (/addgroup) and DM (/addgroup -1003740318613)
+    if context.args and context.args[0].lstrip("-").isdigit():
+        target_id = int(context.args[0])
+        try:
+            target_chat = await context.bot.get_chat(target_id)
+            title = target_chat.title or str(target_id)
+            try:
+                link = await context.bot.export_chat_invite_link(target_id)
+            except Exception:
+                link = f"https://t.me/{target_chat.username}" if target_chat.username else ""
+        except Exception as e:
+            await msg.reply_text(f"❌ Group ID <code>{target_id}</code> fetch nahi ho paya: <code>{html.escape(str(e)[:60])}</code>", parse_mode=ParseMode.HTML)
+            return
+    elif chat.type in ("group", "supergroup"):
+        target_id = chat.id
+        title = chat.title or str(target_id)
+        try:
+            link = await context.bot.export_chat_invite_link(target_id)
+        except Exception:
+            link = f"https://t.me/{chat.username}" if chat.username else ""
+    else:
+        await msg.reply_text(
+            "⚠️ Group ke andar <code>/addgroup@hawkins_by_crunchyroll_bot</code> chalayein ya DM mein <code>/addgroup -100xxxx</code> likhein.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    db.setdefault("approved_groups", {})[str(target_id)] = {"title": title, "link": link}
     save_db(db)
-    await update.effective_message.reply_text(f"✅ Group <b>{html.escape(chat.title or '')}</b> approved!", parse_mode=ParseMode.HTML)
+    await msg.reply_text(
+        f"✅ <b>GROUP APPROVED!</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"🏷 <b>Group:</b> <code>{html.escape(title)}</code>\n"
+        f"🆔 <b>Chat ID:</b> <code>{target_id}</code>\n"
+        f"👤 <b>Approved By:</b> {clickable_user(user)}",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 async def cmd_delgroup(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1187,7 +1217,6 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_restore(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    db = load_db()
     msg = update.effective_message
     if not is_owner(update.effective_user.id) or not msg.reply_to_message or not msg.reply_to_message.document:
         return
@@ -1215,7 +1244,7 @@ async def cmd_broadcast(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ==============================================================================
-# 11. CALLBACK BUTTONS, TEXT ROUTER & AUTO-LEAVE UNAPPROVED GROUPS
+# 11. CALLBACK BUTTONS, TEXT ROUTER & GROUP JOIN GUARD
 # ==============================================================================
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -1225,21 +1254,66 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data or ""
     db = load_db()
 
+    # Smart Upload YES / NO Confirmation Handlers
+    if data.startswith("upyes_"):
+        up_id = data.split("_", 1)[1]
+        info = PENDING_UPLOADS.pop(up_id, None)
+        if not info or info["user_id"] != query.from_user.id:
+            await query.message.edit_text("⚠️ Upload session expire ho gaya hai. File dobara bhejein.")
+            return
+
+        await query.message.edit_text(
+            f"💾 <b>Saving <code>{html.escape(info['filename'])}</code>...</b>\n<code>[███████░░░] 75%</code> Writing to Global Vault...",
+            parse_mode=ParseMode.HTML,
+        )
+        existing_ids = {x["id"] for x in db.get("global_vault", [])}
+        added_ck = added_acc = skipped = 0
+        for it in info["items"]:
+            if it["id"] in existing_ids:
+                skipped += 1
+                continue
+            db["global_vault"].append(it)
+            existing_ids.add(it["id"])
+            if it["kind"] == "cookie":
+                added_ck += 1
+            else:
+                added_acc += 1
+        save_db(db)
+
+        await query.message.edit_text(
+            f"✅ <b>ZERO-SCAN UPLOAD COMPLETE!</b>\n"
+            f"<code>[██████████] 100%</code>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"👤 <b>By:</b> {clickable_user(query.from_user)}\n"
+            f"🍪 <b>Cookies Added:</b> <code>{added_ck}</code>\n"
+            f"🔑 <b>ID:Pass Added:</b> <code>{added_acc}</code>\n"
+            f"⏭ <b>Duplicates Skipped:</b> <code>{skipped}</code>\n"
+            f"📦 <b>Total Global Vault:</b> <code>{total_vault_count(db)}</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    if data.startswith("upno_"):
+        up_id = data.split("_", 1)[1]
+        PENDING_UPLOADS.pop(up_id, None)
+        await query.message.edit_text("❌ <b>Upload Cancelled!</b> Vault mein kuch save nahi kiya gaya.", parse_mode=ParseMode.HTML)
+        return
+
     if data == "menu_plans":
         kb = [
             [
-                InlineKeyboardButton("👑 Mega Fan", callback_data="gen_PC_Mega Fan"),
-                InlineKeyboardButton("💎 Ultimate Fan", callback_data="gen_PC_Ultimate Fan"),
+                InlineKeyboardButton("👑 Mega Fan", callback_data="gen_Mega Fan"),
+                InlineKeyboardButton("💎 Ultimate Fan", callback_data="gen_Ultimate Fan"),
             ],
             [
-                InlineKeyboardButton("⭐ Fan Plan", callback_data="gen_PC_Fan"),
-                InlineKeyboardButton("⚡ Auto Best", callback_data="gen_PC_Auto Best"),
+                InlineKeyboardButton("⭐ Fan Plan", callback_data="gen_Fan"),
+                InlineKeyboardButton("⚡ Auto Best", callback_data="gen_Auto Best"),
             ],
         ]
         await query.message.edit_text("🎯 <b>Choose Crunchyroll Plan:</b>", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(kb))
     elif data.startswith("gen_"):
-        _, dev, plan = data.split("_", 2)
-        await execute_token_delivery(update, context, dev, plan)
+        _, plan = data.split("_", 1)
+        await execute_token_delivery(update, context, plan)
     elif data == "help_crtv":
         await query.message.reply_text(
             "📺 <b>Smart TV Activation:</b>\n"
@@ -1258,7 +1332,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "📖 <b>OWNER &amp; ADMIN COMMANDS (A–Z)</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
             "• <code>/addadmin</code> — Promote user to Admin (Zero-burn)\n"
-            "• <code>/addgroup</code> — Approve current group\n"
+            "• <code>/addgroup</code> — Approve group (in-group or <code>/addgroup -100xxx</code>)\n"
             "• <code>/admins</code> — List all Admins\n"
             "• <code>/approve</code> — Grant VIP DM access\n"
             "• <code>/backup</code> — Download JSON vault backup\n"
@@ -1273,7 +1347,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "• <code>/setlimit &lt;n&gt;</code> — Change daily user limit\n"
             "• <code>/stats</code> — View full metrics\n"
             "• <code>/unapprove</code> — Revoke VIP DM access\n"
-            "• <code>/upload</code> — Reply to ZIP/TXT/JSON (Zero-Scan)"
+            "• <code>/upload</code> — Or send any ZIP/TXT directly for Yes/No upload"
         )
         await query.message.reply_text(guide, parse_mode=ParseMode.HTML)
 
@@ -1288,7 +1362,6 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
     db = load_db()
     uid_str = str(user.id)
 
-    # Check pending interactive export prompt
     pending = db.get("pending_action", {}).get(uid_str)
     if pending and pending.get("type") == "export":
         del db["pending_action"][uid_str]
@@ -1301,13 +1374,12 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
             await msg.reply_text("❌ Export cancelled (invalid number).")
         return
 
-    # Direct QR URL paste
     if "crunchyroll.com/activate" in text.lower() and "code=" in text.lower():
         await process_tv_activation(update, context, text)
 
 
-async def on_chat_member_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Auto-leave unapproved groups on join."""
+async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Auto-leave unapproved groups when bot is added."""
     cmu = update.my_chat_member
     if not cmu:
         return
@@ -1332,7 +1404,7 @@ web_app = FastAPI()
 
 @web_app.get("/")
 def health():
-    return {"status": "online", "bot": "HawkinsCrunchyroll_bot"}
+    return {"status": "online", "bot": BOT_USERNAME}
 
 
 def run_health():
@@ -1349,11 +1421,9 @@ def main():
 
     app = Application.builder().token(BOT_TOKEN).build()
 
-    # User Commands
+    # Clean User Commands (Phone & PC removed)
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
-    app.add_handler(CommandHandler("phone", cmd_phone))
-    app.add_handler(CommandHandler("pc", cmd_pc))
     app.add_handler(CommandHandler("gen", cmd_gen_menu))
     app.add_handler(CommandHandler("crtv", cmd_crtv))
     app.add_handler(CommandHandler("self", cmd_self))
@@ -1380,13 +1450,14 @@ def main():
     app.add_handler(CommandHandler("restore", cmd_restore))
     app.add_handler(CommandHandler("broadcast", cmd_broadcast))
 
-    # Callbacks, QR Photos, Links, Text & Group Join Guard
+    # Callbacks, Smart Direct Upload, QR Photos, Links & Group Guard
     app.add_handler(CallbackQueryHandler(handle_callback))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_direct_document))
     app.add_handler(MessageHandler(filters.PHOTO, handle_qr_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_messages))
-    app.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.StatusUpdate.NEW_CHAT_MEMBERS, on_chat_member_update))
+    app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
 
-    log.info("🚀 HawkinsCrunchyroll_bot polling started...")
+    log.info(f"🚀 @{BOT_USERNAME} polling started...")
     app.run_polling(drop_pending_updates=True)
 
 
